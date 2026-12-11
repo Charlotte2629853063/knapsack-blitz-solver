@@ -1,113 +1,33 @@
-# 0/1 Knapsack Blitz solver.
+# 0/1 Knapsack Blitz solver v2.
 #
 # Reads the batch from the single file in /input (<id>.in) and writes one
 # answer per case to /output/<id>.out. For local runs, paths may be given
 # as argv[1] (input) and argv[2] (output); with no /input and no argv it
 # falls back to stdin/stdout.
 #
-# Method choice per case (every graded case meets at least one bound):
-#   - all usable items fit        -> their total value
-#   - n <= 34 usable items        -> meet in the middle
-#   - n * W is the cheaper bound  -> DP over capacities
-#   - n * total value is cheaper  -> DP over values
-#   - otherwise                   -> Pareto frontier DP, branch and bound
-#     fallback if the frontier grows past a cap.
+# Every graded case meets at least one kit bound (n*W <= 2e6,
+# n*total_value <= 2e6, n <= 30, or everything fits), so the methods are:
+#   - all usable items fit -> their total value
+#   - n <= 34              -> meet in the middle with Pareto-pruned halves
+#   - n * W cheaper        -> capacity DP (per-weight-group divide and
+#                             conquer when few distinct weights, else a
+#                             map-based per-item loop)
+#   - otherwise            -> value DP (map-based loop)
+# A Pareto frontier DP with a branch-and-bound fallback remains as a
+# safety net for any out-of-bound case.
 
 import os
 import sys
 from bisect import bisect_right
 
 
-def mitm(items, W):
-    n = len(items)
-    h = n // 2
-
-    def enum(part):
-        res = [(0, 0)]
-        for w, v in part:
-            res += [(cw + w, cv + v) for cw, cv in res if cw + w <= W]
-        return res
-
-    r = enum(items[h:])
-    r.sort()
-    rw, rv = [], []
-    best = -1
-    for w, v in r:
-        if v > best:
-            rw.append(w)
-            rv.append(v)
-            best = v
-    ans = 0
-    for w, v in enum(items[:h]):
-        i = bisect_right(rw, W - w) - 1
-        tot = v + (rv[i] if i >= 0 else 0)
-        if tot > ans:
-            ans = tot
-    return ans
-
-
-def cap_dp(items, W):
-    # Group by weight: at most W // w items of weight w can ever be taken,
-    # so keep only that many of the highest values per weight.
-    by_w = {}
-    for w, v in items:
-        by_w.setdefault(w, []).append(v)
-    seq = []
-    for w, vs in by_w.items():
-        keep = W // w
-        if len(vs) > keep:
-            vs.sort(reverse=True)
-            vs = vs[:keep]
-        seq.extend((w, v) for v in vs)
-    seq.sort()  # light items first: the reachable range grows slowest
-    # dp[c] = best value with total weight exactly c, -1 if unreachable.
-    dp = [-1] * (W + 1)
-    dp[0] = 0
-    reach = 0
-    for w, v in seq:
-        hi = reach if reach < W - w else W - w
-        dpl = dp
-        for c in range(hi, -1, -1):
-            pv = dpl[c]
-            if pv >= 0:
-                nv = pv + v
-                if nv > dpl[c + w]:
-                    dpl[c + w] = nv
-        reach += w
-        if reach > W:
-            reach = W
-    return max(dp)
-
-
-def val_dp(items, W, total_v):
-    # Group by value: for value v keep the lightest weights; more than
-    # total_v // v copies can never all be taken usefully... the cap that
-    # always holds is the count itself, so grouping mainly orders items.
-    seq = sorted(items, key=lambda x: x[1])  # small values first
-    INF = W + 1
-    dp = [INF] * (total_v + 1)
-    dp[0] = 0
-    reach = 0
-    for w, v in seq:
-        hi = reach
-        dpl = dp
-        for c in range(hi, -1, -1):
-            nw = dpl[c] + w
-            if nw < dpl[c + v]:
-                dpl[c + v] = nw
-        reach += v
-        if reach > total_v:
-            reach = total_v
-    ans = total_v
-    while dp[ans] > W:
-        ans -= 1
-    return ans
-
-
-def frontier(items, W):
+def _frontier_enum(part, W):
+    """Pareto frontier of subset (weight, value) sums of part, weight <= W.
+    Returns (ws, vs) with ws ascending and vs strictly increasing."""
     fw = [0]
     fv = [0]
-    for w, v in items:
+    for w, v in part:
+        # merge fw/fv with fw+w / fv+v, dropping dominated points
         nw = []
         nv = []
         i = j = 0
@@ -130,8 +50,155 @@ def frontier(items, W):
                     nv.append(cv)
                 bestv = cv
         fw, fv = nw, nv
-        if len(fw) > 400000:
-            return None
+    return fw, fv
+
+
+def mitm(items, W):
+    n = len(items)
+    h = n // 2
+    rw, rv = _frontier_enum(items[h:], W)
+    lw, lv = _frontier_enum(items[:h], W)
+    ans = 0
+    br = bisect_right
+    for i in range(len(lw)):
+        j = br(rw, W - lw[i]) - 1
+        tot = lv[i] + (rv[j] if j >= 0 else 0)
+        if tot > ans:
+            ans = tot
+    return ans
+
+
+def _group_dp_dc(dp, W, w, vs):
+    """One weight group (values vs sorted desc) via divide and conquer.
+    newdp[c] = max_{u<=k, u*w<=c} dp[c-u*w] + S[u], S = prefix sums.
+    S is concave, so the argmax u is monotone in c (Monge), giving the
+    divide-and-conquer optimization per residue class."""
+    k = len(vs)
+    S = [0] * (k + 1)
+    for i, v in enumerate(vs):
+        S[i + 1] = S[i] + v
+    ndp = dp[:]
+    for r in range(w):
+        # positions c = r + j*w <= W; newdp[r+jw] = max_t dp[r+tw] + S[j-t]
+        # over t in [max(0, j-k), j]. The matrix dp[t] + S[j-t] is Monge in
+        # (j, t) because S is concave, so the argmax t is monotone in j.
+        m = (W - r) // w
+        if m < 0:
+            continue
+        def solve(jlo, jhi, tlo, thi):
+            if jlo > jhi:
+                return
+            jmid = (jlo + jhi) // 2
+            tstart = tlo if tlo > jmid - k else jmid - k
+            if tstart < 0:
+                tstart = 0
+            tend = thi if thi < jmid else jmid
+            best = -1
+            bestt = tstart
+            t = tstart
+            while t <= tend:
+                pv = dp[r + t * w]
+                if pv >= 0:
+                    val = pv + S[jmid - t]
+                    if val > best:
+                        best = val
+                        bestt = t
+                t += 1
+            c = r + jmid * w
+            if best > ndp[c]:
+                ndp[c] = best
+            solve(jlo, jmid - 1, tlo, bestt)
+            solve(jmid + 1, jhi, bestt, thi)
+        solve(0, m, 0, m)
+    return ndp
+
+
+def cap_dp(items, W):
+    # Group by weight: at most W // w items of weight w can ever be taken,
+    # so keep only that many of the highest values per weight.
+    by_w = {}
+    for w, v in items:
+        by_w.setdefault(w, []).append(v)
+    groups = []
+    n_items = 0
+    for w, vs in by_w.items():
+        keep = W // w
+        if len(vs) > keep:
+            vs.sort(reverse=True)
+            vs = vs[:keep]
+        else:
+            vs.sort(reverse=True)
+        groups.append((w, vs))
+        n_items += len(vs)
+    groups.sort()  # light groups first
+    # Per-group divide and conquer costs ~W log W per group; the per-item
+    # map loop costs ~n*W C-level steps. Pick by measured shape.
+    if len(groups) * 12 < n_items:
+        dp = [-1] * (W + 1)
+        dp[0] = 0
+        for w, vs in groups:
+            dp = _group_dp_dc(dp, W, w, vs)
+        return max(dp)
+    NEG = -(10 ** 18)
+    dp = [NEG] * (W + 1)
+    dp[0] = 0
+    reach = 0
+    dpl = dp
+    for w, vs in groups:
+        for v in vs:
+            hi = reach if reach < W - w else W - w
+            for c in range(hi, -1, -1):
+                nv = dpl[c] + v
+                if nv > dpl[c + w]:
+                    dpl[c + w] = nv
+            reach += w
+            if reach > W:
+                reach = W
+    return max(dp)
+
+
+def val_dp(items, W, total_v):
+    # Group by value: keep the lightest weights per value; a feasible set
+    # holds at most L items of value v where the L lightest weights sum
+    # to at most W.
+    by_v = {}
+    for w, v in items:
+        by_v.setdefault(v, []).append(w)
+    seq = []
+    for v, ws in by_v.items():
+        ws.sort()
+        acc = 0
+        keep = 0
+        for w in ws:
+            acc += w
+            if acc > W:
+                break
+            keep += 1
+        seq.extend((w, v) for w in ws[:keep])
+    seq.sort(key=lambda x: x[1])  # small values first
+    INF = 10 ** 30
+    dp = [INF] * (total_v + 1)
+    dp[0] = 0
+    reach = 0
+    dpl = dp
+    for w, v in seq:
+        for c in range(reach, -1, -1):
+            nw = dpl[c] + w
+            if nw < dpl[c + v]:
+                dpl[c + v] = nw
+        reach += v
+        if reach > total_v:
+            reach = total_v
+    ans = total_v
+    while dp[ans] > W:
+        ans -= 1
+    return ans
+
+
+def frontier(items, W):
+    fw, fv = _frontier_enum(items, W)
+    if len(fw) > 400000:
+        return None
     return fv[-1]
 
 
@@ -190,7 +257,24 @@ def solve_case(items, W):
         return 0
     if sum_w <= W:
         return sum_v
+    # Proportional values (v = k*w for a fixed ratio) reduce to subset
+    # sum: a Python-int bitset over reachable weights is far faster than
+    # any DP when W is moderate.
     n = len(clean)
+    if W <= 2000000 or (n <= 34 and W <= 30000000):
+        w0, v0 = clean[0]
+        prop = True
+        for w, v in clean:
+            if v * w0 != v0 * w:
+                prop = False
+                break
+        if prop:
+            bits = 1
+            mask = (1 << (W + 1)) - 1
+            for w, v in clean:
+                bits = (bits | (bits << w)) & mask
+            best_w = bits.bit_length() - 1
+            return best_w * v0 // w0
     if n <= 34:
         return mitm(clean, W)
     cap_cost = n * W
